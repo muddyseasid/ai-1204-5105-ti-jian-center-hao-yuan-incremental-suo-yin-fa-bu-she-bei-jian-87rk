@@ -62,6 +62,7 @@ class ClinicShardConfig:
     min_slot_duration_min: int
     max_slot_duration_min: int
     ranking_weights: dict[str, float]
+    channel_scale_bounds: dict[str, tuple[float, float]]
     bm25_k1: float
     bm25_b: float
     retain_tombstone_generations: int
@@ -75,6 +76,30 @@ class ClinicShardConfig:
             if low <= start_min < high:
                 return band_name
         return "OFF_PEAK"
+
+    def resolve_time_bands_for_interval(
+        self,
+        start_min: int,
+        end_min: int,
+    ) -> tuple[str, ...]:
+        """Return every time band overlapped by the half-open interval [start_min, end_min).
+
+        A slot crossing a band boundary (e.g. [510, 570) spanning EARLY/MORNING) is
+        mirrored into both band shards so band-scoped scans never miss it. Bands are
+        ordered by their lower bound and de-duplicated while preserving that order.
+        """
+        ordered_bands = sorted(self.time_bands.items(), key=lambda item: item[1][0])
+        bands: list[str] = []
+        for band_name, (low, high) in ordered_bands:
+            if start_min < high and low < end_min:
+                bands.append(band_name)
+        if not bands:
+            bands.append(self.resolve_time_band(start_min))
+        return tuple(dict.fromkeys(bands))
+
+    def channel_bound(self, channel: str) -> tuple[float, float]:
+        """Return the fixed (low, high) reference scale for one fusion channel."""
+        return self.channel_scale_bounds[channel]
 
 
 def default_config_path() -> Path:
@@ -95,6 +120,22 @@ def load_shard_config(config_path: str | Path | None = None) -> ClinicShardConfi
     }
     bounds = raw["slot_duration_bounds_min"]
     weights = {str(k): float(v) for k, v in raw["ranking_weights"].items()}
+    default_channel_bounds = {
+        "lexical_bm25": (0.0, 20.0),
+        "urgency_score": (0.0, 10000.0),
+        "device_load_affinity": (-5.0, 5.0),
+        "travel_penalty_km": (0.0, 50.0),
+    }
+    raw_channel_bounds = raw.get("channel_scale_bounds", {})
+    channel_bounds = {
+        key: (
+            float(raw_channel_bounds[key][0]),
+            float(raw_channel_bounds[key][1]),
+        )
+        if key in raw_channel_bounds
+        else value
+        for key, value in default_channel_bounds.items()
+    }
     bm25 = raw["bm25"]
     reaper = raw["reaper"]
     return ClinicShardConfig(
@@ -106,6 +147,7 @@ def load_shard_config(config_path: str | Path | None = None) -> ClinicShardConfi
         min_slot_duration_min=int(bounds["min"]),
         max_slot_duration_min=int(bounds["max"]),
         ranking_weights=weights,
+        channel_scale_bounds=channel_bounds,
         bm25_k1=float(bm25["k1"]),
         bm25_b=float(bm25["b"]),
         retain_tombstone_generations=int(reaper["retain_tombstone_generations"]),
@@ -190,6 +232,7 @@ CREATE TABLE IF NOT EXISTS shard_signatures (
     posting_count INTEGER NOT NULL,
     shard_digest TEXT NOT NULL,
     updated_at TEXT NOT NULL,
+    alias_slot_ids_json TEXT NOT NULL DEFAULT '[]',
     PRIMARY KEY (generation_id, shard_key)
 );
 
@@ -244,6 +287,7 @@ class SlotWalDatabase:
         conn = self._open_connection()
         try:
             conn.executescript(SCHEMA_SQL)
+            self._apply_lightweight_migrations(conn)
             now = utc_now_iso()
             row = conn.execute(
                 "SELECT generation_id FROM active_pointer WHERE singleton_id = 1"
@@ -280,6 +324,19 @@ class SlotWalDatabase:
                 conn.execute("COMMIT")
         finally:
             conn.close()
+
+    @staticmethod
+    def _apply_lightweight_migrations(conn: sqlite3.Connection) -> None:
+        """Add columns introduced after the initial snapshot to pre-existing databases."""
+        columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(shard_signatures)").fetchall()
+        }
+        if "alias_slot_ids_json" not in columns:
+            conn.execute(
+                "ALTER TABLE shard_signatures "
+                "ADD COLUMN alias_slot_ids_json TEXT NOT NULL DEFAULT '[]'"
+            )
 
     @contextlib.contextmanager
     def read_conn(self) -> Iterator[sqlite3.Connection]:

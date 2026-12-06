@@ -23,6 +23,7 @@ class SlotQueryRequest:
     top_k: int = 5
     logit_temperature: float = 1.0
     logit_scale: float = 4.0
+    continuation_cursor: str | None = None
 
     @classmethod
     def from_mapping(cls, raw: dict[str, Any]) -> SlotQueryRequest:
@@ -30,6 +31,7 @@ class SlotQueryRequest:
         campus = raw.get("campus_id")
         modality = raw.get("modality")
         service_date = raw.get("service_date")
+        cursor = raw.get("continuation_cursor") or raw.get("cursor")
         return cls(
             query_id=str(raw.get("query_id", "q-anon")).strip() or "q-anon",
             exam_query=str(raw.get("exam_query", "")).strip(),
@@ -44,6 +46,7 @@ class SlotQueryRequest:
             top_k=max(1, int(raw.get("top_k", 5))),
             logit_temperature=float(raw.get("logit_temperature", 1.0)),
             logit_scale=float(raw.get("logit_scale", 4.0)),
+            continuation_cursor=str(cursor).strip() if cursor else None,
         )
 
 
@@ -112,6 +115,8 @@ class SlotQueryResponse:
     hits: tuple[RankedSlotHit, ...]
     empty_reason: str | None = None
     alternative_modality_count: int = 0
+    next_continuation_cursor: str | None = None
+    has_more: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -123,6 +128,8 @@ class SlotQueryResponse:
             "hit_count": len(self.hits),
             "empty_reason": self.empty_reason,
             "alternative_modality_count": self.alternative_modality_count,
+            "next_continuation_cursor": self.next_continuation_cursor,
+            "has_more": self.has_more,
             "hits": [hit.to_dict() for hit in self.hits],
         }
 

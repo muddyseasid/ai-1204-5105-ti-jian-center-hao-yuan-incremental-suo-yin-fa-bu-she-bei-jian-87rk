@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import collections
+import dataclasses
 import json
 import sqlite3
 from typing import Iterable
@@ -24,6 +25,7 @@ from clinic_slot_index.device_shard_index.shard_builder import (
     ShardPostingCache,
     build_shard_postings,
     compute_shard_key,
+    compute_shard_keys,
     tokenize_query_text,
 )
 from clinic_slot_index.schedule_feed_parser.contracts import (
@@ -48,6 +50,10 @@ class DeviceShardIndexService:
         """Public helper exposing shard partitioning for a slot."""
         return compute_shard_key(slot, self.config)
 
+    def route_shard_keys(self, slot: NormalizedSlotRecord) -> tuple[str, ...]:
+        """Public helper exposing every shard key a slot is mirrored into."""
+        return compute_shard_keys(slot, self.config)
+
     def normalize_query_terms(self, query_text: str) -> list[str]:
         """Public helper exposing index-compatible query tokenization."""
         return tokenize_query_text(query_text)
@@ -58,12 +64,23 @@ class DeviceShardIndexService:
         generation_id: str,
         slots: Iterable[NormalizedSlotRecord],
     ) -> ShardBuildSummary:
-        """Persist slot records, shard postings, and signatures inside caller's tx."""
+        """Persist slot records, shard postings, and signatures inside caller's tx.
+
+        Each slot keeps exactly one canonical ``slot_records`` row in its home
+        (start-minute band) shard. Slots whose half-open interval crosses an
+        adjacent time-band boundary are mirrored as alias postings into every other
+        touched band shard, so a full or band-scoped scan sees the slot at both ends
+        of the boundary without duplicating conservation-counted slot state.
+        """
         grouped: dict[str, list[NormalizedSlotRecord]] = collections.defaultdict(list)
+        alias_ids_by_shard: dict[str, set[str]] = collections.defaultdict(set)
         all_slots = sorted(slots, key=lambda s: s.slot_id)
         for slot in all_slots:
-            shard_key = compute_shard_key(slot, self.config)
-            grouped[shard_key].append(slot)
+            shard_keys = compute_shard_keys(slot, self.config)
+            for idx, shard_key in enumerate(shard_keys):
+                grouped[shard_key].append(slot)
+                if idx > 0:
+                    alias_ids_by_shard[shard_key].add(slot.slot_id)
 
         conn.execute("DELETE FROM slot_records WHERE generation_id = ?", (generation_id,))
         conn.execute("DELETE FROM shard_postings WHERE generation_id = ?", (generation_id,))
@@ -72,8 +89,12 @@ class DeviceShardIndexService:
         signatures: list[ShardSignature] = []
         total_postings = 0
         for shard_key in sorted(grouped):
-            shard_slots = grouped[shard_key]
+            shard_slots = sorted(grouped[shard_key], key=lambda s: s.slot_id)
+            alias_ids = frozenset(alias_ids_by_shard.get(shard_key, set()))
             for slot in shard_slots:
+                if slot.slot_id in alias_ids:
+                    # Cross-band mirror: canonical row stays in the home shard only.
+                    continue
                 conn.execute(
                     """
                     INSERT INTO slot_records (
@@ -114,7 +135,9 @@ class DeviceShardIndexService:
                 shard_slots=shard_slots,
                 bm25_k1=self.config.bm25_k1,
                 bm25_b=self.config.bm25_b,
+                alias_slot_ids=alias_ids,
             )
+            sig = dataclasses.replace(sig, alias_slot_ids=tuple(sorted(alias_ids)))
             signatures.append(sig)
             total_postings += len(postings)
             conn.executemany(
@@ -140,8 +163,8 @@ class DeviceShardIndexService:
                 """
                 INSERT INTO shard_signatures (
                     generation_id, shard_key, slot_count, tombstone_count,
-                    posting_count, shard_digest, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    posting_count, shard_digest, updated_at, alias_slot_ids_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     sig.generation_id,
@@ -151,6 +174,7 @@ class DeviceShardIndexService:
                     sig.posting_count,
                     sig.shard_digest,
                     sig.updated_at,
+                    json.dumps(list(sig.alias_slot_ids), ensure_ascii=False),
                 ),
             )
 
@@ -189,7 +213,7 @@ class DeviceShardIndexService:
             rows = conn.execute(
                 """
                 SELECT generation_id, shard_key, slot_count, tombstone_count,
-                       posting_count, shard_digest, updated_at
+                       posting_count, shard_digest, updated_at, alias_slot_ids_json
                 FROM shard_signatures
                 WHERE generation_id = ?
                 ORDER BY shard_key ASC
@@ -205,6 +229,9 @@ class DeviceShardIndexService:
                 posting_count=int(row["posting_count"]),
                 shard_digest=row["shard_digest"],
                 updated_at=row["updated_at"],
+                alias_slot_ids=tuple(
+                    sorted(json.loads(row["alias_slot_ids_json"] or "[]"))
+                ),
             )
             for row in rows
         )
@@ -225,12 +252,18 @@ class DeviceShardIndexService:
         return tuple(self._row_to_slot(row) for row in rows)
 
     def fetch_shard_snapshot(self, generation_id: str, shard_key: str) -> ShardSnapshot | None:
-        """Fetch a shard snapshot with live WAL digest verification."""
+        """Fetch a shard snapshot with live WAL digest verification.
+
+        Home slots are read from this shard's ``slot_records`` rows; cross-band alias
+        slots (whose canonical row lives in an adjacent band shard) are hydrated from
+        their home rows so band-scoped scans surface boundary-spanning slots at both
+        ends, while conservation-counted slot state still has exactly one owner.
+        """
         with self.db.read_conn() as conn:
             sig_row = conn.execute(
                 """
                 SELECT generation_id, shard_key, slot_count, tombstone_count,
-                       posting_count, shard_digest, updated_at
+                       posting_count, shard_digest, updated_at, alias_slot_ids_json
                 FROM shard_signatures
                 WHERE generation_id = ? AND shard_key = ?
                 """,
@@ -240,6 +273,9 @@ class DeviceShardIndexService:
                 self._cache.invalidate_shard(generation_id, shard_key)
                 return None
 
+            alias_slot_ids = tuple(
+                sorted(json.loads(sig_row["alias_slot_ids_json"] or "[]"))
+            )
             signature = ShardSignature(
                 generation_id=sig_row["generation_id"],
                 shard_key=sig_row["shard_key"],
@@ -248,6 +284,7 @@ class DeviceShardIndexService:
                 posting_count=int(sig_row["posting_count"]),
                 shard_digest=sig_row["shard_digest"],
                 updated_at=sig_row["updated_at"],
+                alias_slot_ids=alias_slot_ids,
             )
             cached = self._cache.get_if_fresh(generation_id, shard_key, signature.shard_digest)
             if cached is not None:
@@ -262,6 +299,22 @@ class DeviceShardIndexService:
                 (generation_id, shard_key),
             ).fetchall()
             active_slots = {row["slot_id"]: self._row_to_slot(row) for row in slot_rows}
+
+            # Hydrate cross-band alias slots from their canonical home rows.
+            if alias_slot_ids:
+                placeholders = ",".join("?" for _ in alias_slot_ids)
+                alias_rows = conn.execute(
+                    f"""
+                    SELECT * FROM slot_records
+                    WHERE generation_id = ?
+                      AND status = 'ACTIVE'
+                      AND slot_id IN ({placeholders})
+                    ORDER BY slot_id ASC
+                    """,
+                    (generation_id, *alias_slot_ids),
+                ).fetchall()
+                for row in alias_rows:
+                    active_slots.setdefault(row["slot_id"], self._row_to_slot(row))
 
             posting_rows = conn.execute(
                 """

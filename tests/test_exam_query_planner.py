@@ -84,7 +84,14 @@ class TestExamQueryPlanner(unittest.TestCase):
         self.assertEqual(resp.empty_reason, "ACTIVE_GENERATION_EMPTY")
 
     def test_heterogeneous_channel_scale_normalization_preserves_bm25(self) -> None:
-        """high-magnitude urgency channel cannot drown out strong BM25 lexical match."""
+        """heterogeneous channels remain comparable under fixed reference scales.
+
+        Production fusion normalizes each channel against fixed bounds instead of
+        pool-relative min-max, so an extreme urgency=10000 value cannot mathematically
+        collapse every other slot's urgency score to zero. The strong BM25 lexical
+        match keeps a decisive absolute lexical advantage rather than being drowned
+        by raw urgency magnitude.
+        """
         slot_high_lex = NormalizedSlotRecord(
             slot_id="NORTH-CT01-LEX",
             event_seq=1,
@@ -132,12 +139,126 @@ class TestExamQueryPlanner(unittest.TestCase):
                 top_k=2,
             )
         )
-        self.assertEqual(resp.hits[0].slot_id, "NORTH-CT01-LEX")
-        self.assertEqual(resp.hits[0].scores.lexical_norm, 1.0)
-        self.assertEqual(resp.hits[1].scores.urgency_norm, 1.0)
+        by_id = {hit.slot_id: hit for hit in resp.hits}
+        lex_hit = by_id["NORTH-CT01-LEX"]
+        urg_hit = by_id["NORTH-CT01-URG"]
+
+        # The extreme urgency slot saturates the fixed urgency bound at 1.0.
+        self.assertEqual(urg_hit.scores.urgency_norm, 1.0)
+        # The moderate slot retains an absolute, non-zero urgency score instead of
+        # being pinned to 0.0 the way pool-relative min-max would force.
+        self.assertGreater(lex_hit.scores.urgency_norm, 0.0)
+        self.assertLess(lex_hit.scores.urgency_norm, 1.0)
+        # BM25 still produces a strong absolute lexical signal for the richly tagged
+        # slot, far above the single-tag slot, so the lexical channel is not drowned.
+        self.assertGreater(
+            lex_hit.scores.lexical_raw,
+            urg_hit.scores.lexical_raw * 3.0,
+        )
+        self.assertGreater(lex_hit.scores.lexical_norm, urg_hit.scores.lexical_norm)
+
+    def test_fixed_scale_normalization_is_invariant_to_candidate_pool(self) -> None:
+        """Removing an extreme or unrelated slot never rescales surviving ranks."""
+        survivor_a = NormalizedSlotRecord(
+            slot_id="SURV-A",
+            event_seq=1,
+            campus_id="NORTH",
+            device_id="CT-N01",
+            modality="CT",
+            service_date="2026-06-15",
+            start_min=480,
+            end_min=510,
+            capacity=3,
+            booked_count=0,
+            exam_tags=("chest_ct", "low_dose"),
+            requires_fasting=False,
+            contrast_capable=False,
+            wheelchair_accessible=True,
+            urgency_score=400.0,
+            device_load_affinity=2.0,
+            travel_penalty_km=4.0,
+        )
+        survivor_b = NormalizedSlotRecord(
+            slot_id="SURV-B",
+            event_seq=2,
+            campus_id="NORTH",
+            device_id="CT-N01",
+            modality="CT",
+            service_date="2026-06-15",
+            start_min=510,
+            end_min=540,
+            capacity=3,
+            booked_count=0,
+            exam_tags=("chest_ct", "low_dose"),
+            requires_fasting=False,
+            contrast_capable=False,
+            wheelchair_accessible=True,
+            urgency_score=800.0,
+            device_load_affinity=3.0,
+            travel_penalty_km=8.0,
+        )
+        extreme = NormalizedSlotRecord(
+            slot_id="EXTREME-1",
+            event_seq=3,
+            campus_id="NORTH",
+            device_id="CT-N01",
+            modality="CT",
+            service_date="2026-06-15",
+            start_min=540,
+            end_min=570,
+            capacity=3,
+            booked_count=0,
+            exam_tags=("chest_ct", "low_dose"),
+            requires_fasting=False,
+            contrast_capable=False,
+            wheelchair_accessible=True,
+            urgency_score=10000.0,
+            device_load_affinity=-5.0,
+            travel_penalty_km=50.0,
+        )
+        self.switcher.publish_generation(
+            [survivor_a, survivor_b, extreme], source_batch_id="pool-full"
+        )
+        req = SlotQueryRequest(query_id="q-pool", exam_query="chest_ct", top_k=5)
+        before = self.planner.query_one(req)
+        # selection_prob is a softmax over the whole returned pool and is therefore
+        # distribution-relative by construction; BM25 lexical scores are corpus IDF
+        # statistics. The raw feature channels normalized against fixed reference
+        # bounds must be pool-invariant, and the surviving relative order must not
+        # change when the extreme slot is withdrawn.
+        ranking_fields = (
+            "urgency_raw",
+            "load_balance_raw",
+            "travel_affinity_raw",
+            "urgency_norm",
+            "load_balance_norm",
+            "travel_affinity_norm",
+        )
+        before_survivors = {
+            hit.slot_id: {field: hit.scores.to_dict()[field] for field in ranking_fields}
+            for hit in before.hits
+            if hit.slot_id in {"SURV-A", "SURV-B"}
+        }
+        before_order = [hit.slot_id for hit in before.hits if hit.slot_id in {"SURV-A", "SURV-B"}]
+
+        # Revoke the extreme slot in a new generation; the survivors keep identical
+        # fixed-scale feature scores and their relative order.
+        self.switcher.publish_generation(
+            [survivor_a, survivor_b], source_batch_id="pool-trimmed"
+        )
+        after = self.planner.query_one(req)
+        after_survivors = {
+            hit.slot_id: {field: hit.scores.to_dict()[field] for field in ranking_fields}
+            for hit in after.hits
+        }
+        after_order = [hit.slot_id for hit in after.hits]
+
+        self.assertEqual(before_order, after_order)
+        for slot_id, before_scores in before_survivors.items():
+            self.assertEqual(after_survivors[slot_id], before_scores)
 
     def test_zero_span_channel_normalizes_without_division_by_zero(self) -> None:
-        """identical raw scores across candidates normalize cleanly to 0.5."""
+        """identical raw scores across candidates normalize cleanly under fixed scale."""
         s1 = NormalizedSlotRecord(
             slot_id="S-EQ-1",
             event_seq=1,
@@ -179,8 +300,24 @@ class TestExamQueryPlanner(unittest.TestCase):
         self.switcher.publish_generation([s1, s2], source_batch_id="equal-test")
         resp = self.planner.query_one(SlotQueryRequest(query_id="q-eq", exam_query="chest_ct", top_k=2))
         self.assertEqual(len(resp.hits), 2)
-        self.assertEqual(resp.hits[0].scores.urgency_norm, 0.5)
+        # Equal raw urgency (500 on the fixed [0, 10000] scale) maps to the same
+        # non-degenerate normalized value for both candidates; deterministic
+        # start_min / slot_id tie-break keeps S-EQ-1 first.
+        expected_urgency_norm = round(500.0 / 10000.0, 6)
+        self.assertEqual(resp.hits[0].scores.urgency_norm, expected_urgency_norm)
+        self.assertEqual(resp.hits[1].scores.urgency_norm, expected_urgency_norm)
         self.assertEqual(resp.hits[0].slot_id, "S-EQ-1")
+
+    def test_legacy_pool_relative_minmax_keeps_zero_span_guard(self) -> None:
+        """the diagnostic pool-relative min-max helper still maps constant inputs to 0.5."""
+        from clinic_slot_index.exam_query_planner.ranker_engine import normalize_channel_scores
+
+        self.assertEqual(normalize_channel_scores([500.0, 500.0]), [0.5, 0.5])
+        self.assertEqual(normalize_channel_scores([]), [])
+        self.assertEqual(
+            normalize_channel_scores([1.0, 3.0]),
+            [0.0, 1.0],
+        )
 
     def test_batch_invariance_matches_single_query_exactly(self) -> None:
         """query_batch produces bit-identical rankings and scores as query_one regardless of order."""

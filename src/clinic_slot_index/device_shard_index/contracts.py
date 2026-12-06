@@ -35,6 +35,7 @@ class ShardSignature:
     posting_count: int
     shard_digest: str
     updated_at: str
+    alias_slot_ids: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)

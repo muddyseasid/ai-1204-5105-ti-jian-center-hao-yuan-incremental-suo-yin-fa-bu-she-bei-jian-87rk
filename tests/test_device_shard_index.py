@@ -120,6 +120,81 @@ class TestDeviceShardIndex(unittest.TestCase):
         self.shards.build_and_persist_generation("gen-0001", self.slots)
         self.assertIsNone(self.shards.fetch_shard_snapshot("gen-0001", "WEST:MRI:EVENING"))
 
+    def test_cross_boundary_slot_is_mirrored_to_adjacent_band_shards(self) -> None:
+        """A [510, 570) slot appears in both EARLY and MORNING shards with one record."""
+        cross = NormalizedSlotRecord(
+            slot_id="NORTH-CT99-CROSS",
+            event_seq=90,
+            campus_id="NORTH",
+            device_id="CT-N99",
+            modality="CT",
+            service_date="2026-06-15",
+            start_min=510,
+            end_min=570,
+            capacity=3,
+            booked_count=0,
+            exam_tags=("chest_ct",),
+            requires_fasting=False,
+            contrast_capable=False,
+            wheelchair_accessible=True,
+            urgency_score=500.0,
+            device_load_affinity=2.0,
+            travel_penalty_km=3.0,
+        )
+        summary = self.shards.build_and_persist_generation("gen-cross", [cross])
+        keys = {sig.shard_key for sig in summary.signatures}
+        self.assertEqual(keys, {"NORTH:CT:EARLY", "NORTH:CT:MORNING"})
+        sig_by_key = {sig.shard_key: sig for sig in summary.signatures}
+        self.assertEqual(sig_by_key["NORTH:CT:EARLY"].alias_slot_ids, ())
+        self.assertEqual(
+            sig_by_key["NORTH:CT:MORNING"].alias_slot_ids,
+            ("NORTH-CT99-CROSS",),
+        )
+
+        # Both band shards expose the slot as active and lexically retrievable.
+        for shard_key in ("NORTH:CT:EARLY", "NORTH:CT:MORNING"):
+            snap = self.shards.fetch_shard_snapshot("gen-cross", shard_key)
+            self.assertIsNotNone(snap)
+            assert snap is not None
+            self.assertIn("NORTH-CT99-CROSS", snap.active_slots)
+            self.assertTrue(
+                any(p.slot_id == "NORTH-CT99-CROSS" for p in snap.matching_postings("chest_ct"))
+            )
+
+        # Conservation: exactly one canonical slot_records row despite two shards.
+        rows = self.shards.load_generation_slots("gen-cross", include_inactive=True)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].slot_id, "NORTH-CT99-CROSS")
+
+    def test_alias_shard_tombstone_count_only_counts_home_rows(self) -> None:
+        """Mirrored alias slots never inflate home-shard tombstone accounting."""
+        cross = NormalizedSlotRecord(
+            slot_id="NORTH-CT99-CROSS",
+            event_seq=90,
+            campus_id="NORTH",
+            device_id="CT-N99",
+            modality="CT",
+            service_date="2026-06-15",
+            start_min=510,
+            end_min=570,
+            capacity=3,
+            booked_count=0,
+            exam_tags=("chest_ct",),
+            requires_fasting=False,
+            contrast_capable=False,
+            wheelchair_accessible=True,
+            urgency_score=500.0,
+            device_load_affinity=2.0,
+            travel_penalty_km=3.0,
+        )
+        revoked = dataclasses.replace(cross, slot_id="NORTH-CT98-DEAD", status=SlotStatus.REVOKED)
+        summary = self.shards.build_and_persist_generation("gen-mix", [cross, revoked])
+        sig_by_key = {sig.shard_key: sig for sig in summary.signatures}
+        # The home EARLY shard owns both rows (one active, one revoked tombstone).
+        self.assertEqual(sig_by_key["NORTH:CT:EARLY"].tombstone_count, 1)
+        # The MORNING alias shard only mirrors the active cross slot.
+        self.assertEqual(sig_by_key["NORTH:CT:MORNING"].tombstone_count, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

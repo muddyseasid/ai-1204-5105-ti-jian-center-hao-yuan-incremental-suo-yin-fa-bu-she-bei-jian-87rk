@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import math
 from typing import Mapping, Sequence
 
+from clinic_slot_index.core.slot_wal_db import ClinicShardConfig
 from clinic_slot_index.device_shard_index.contracts import ShardSnapshot
 from clinic_slot_index.exam_query_planner.contracts import (
     ChannelScoreBreakdown,
@@ -53,8 +56,14 @@ def stable_softmax_probs(
 def normalize_channel_scores(values: Sequence[float]) -> list[float]:
     """Scale heterogeneous channel scores into [0.0, 1.0] with zero-span guard.
 
+    Pool-relative min-max normalization used for isolated diagnostic scoring.
     Prevents large-magnitude channels (e.g., urgency in [0, 10000]) from drowning
     smaller-magnitude signals (e.g., BM25 in [0, 20] or load affinity in [-5, 5]).
+
+    Note: production fusion uses :func:`scale_channel_to_fixed_bounds` instead.
+    Pool-relative rescaling would re-normalize every survivor whenever one extreme
+    slot is revoked, swapping the ranks of unrelated bookable slots; fixed reference
+    bounds keep each slot's normalized score invariant to candidate-pool changes.
     """
     if not values:
         return []
@@ -65,6 +74,55 @@ def normalize_channel_scores(values: Sequence[float]) -> list[float]:
     if span <= 1e-12:
         return [0.5 for _ in floats]
     return [(v - lo) / span for v in floats]
+
+
+def scale_channel_to_fixed_bounds(
+    values: Sequence[float],
+    lower: float,
+    upper: float,
+) -> list[float]:
+    """Map raw channel values onto [0.0, 1.0] using fixed reference bounds.
+
+    The scale is independent of the current candidate pool, so removing an extreme
+    or unrelated slot never rescales the surviving slots and cannot distort their
+    relative ordering. Values outside the configured bounds are clamped; identical
+    inputs collapse to the same normalized score (no artificial min-max spread).
+    """
+    if not values:
+        return []
+    lo = float(lower)
+    hi = float(upper)
+    if hi - lo <= 1e-12:
+        return [0.5 for _ in values]
+    scaled: list[float] = []
+    for value in values:
+        v = max(lo, min(hi, float(value)))
+        scaled.append((v - lo) / (hi - lo))
+    return scaled
+
+
+def encode_continuation_cursor(rank_position: int, slot_id: str) -> str:
+    """Encode the last fully-served rank position into an opaque base64 cursor."""
+    payload = json.dumps(
+        {"p": int(rank_position), "sid": str(slot_id)},
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+
+
+def decode_continuation_cursor(cursor: str) -> tuple[int, str]:
+    """Decode an opaque continuation cursor back into (rank_position, slot_id)."""
+    try:
+        padded = cursor + "=" * (-len(cursor) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        position = int(payload["p"])
+        slot_id = str(payload["sid"])
+    except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Invalid continuation cursor: {cursor!r}") from exc
+    if position < 0 or not slot_id:
+        raise ValueError(f"Invalid continuation cursor: {cursor!r}")
+    return position, slot_id
 
 
 def slot_matches_filters(slot: NormalizedSlotRecord, req: SlotQueryRequest) -> bool:
@@ -95,9 +153,18 @@ def collect_shard_candidates(
     query_terms: Sequence[str],
     req: SlotQueryRequest,
 ) -> tuple[list[tuple[NormalizedSlotRecord, str, float]], int]:
-    """Gather filtered active candidates and raw BM25 lexical scores from shards."""
+    """Gather filtered active candidates and raw BM25 lexical scores from shards.
+
+    A boundary-spanning slot is mirrored into two adjacent band shards, so the same
+    slot can be visited twice. It is de-duplicated by slot_id here: the first
+    qualifying occurrence (highest accumulated lexical score, then home shard) wins,
+    guaranteeing each bookable slot contributes exactly one ranked candidate while
+    still being discoverable from either end of the crossed band boundary.
+    """
     candidates: list[tuple[NormalizedSlotRecord, str, float]] = []
     alt_modality_count = 0
+    seen_alt_modality: set[str] = set()
+    best_by_slot: dict[str, tuple[NormalizedSlotRecord, str, float]] = {}
 
     for snapshot in snapshots:
         shard_key = snapshot.signature.shard_key
@@ -112,15 +179,19 @@ def collect_shard_candidates(
         for slot_id in sorted(snapshot.active_slots):
             slot = snapshot.active_slots[slot_id]
             if req.modality and slot.modality == req.modality and slot.available_quota > 0:
-                if req.service_date is None or slot.service_date == req.service_date:
+                if (req.service_date is None or slot.service_date == req.service_date) and slot_id not in seen_alt_modality:
+                    seen_alt_modality.add(slot_id)
                     alt_modality_count += 1
             if not slot_matches_filters(slot, req):
                 continue
             lexical_raw = lexical_by_slot.get(slot_id, 0.0)
             if query_terms and lexical_raw <= 0.0:
                 continue
-            candidates.append((slot, shard_key, lexical_raw))
+            incumbent = best_by_slot.get(slot_id)
+            if incumbent is None or lexical_raw > incumbent[2]:
+                best_by_slot[slot_id] = (slot, shard_key, lexical_raw)
 
+    candidates = list(best_by_slot.values())
     candidates.sort(key=lambda item: item[0].slot_id)
     return candidates, alt_modality_count
 
@@ -129,20 +200,45 @@ def rank_candidates_isolated(
     candidates: Sequence[tuple[NormalizedSlotRecord, str, float]],
     weights: Mapping[str, float],
     req: SlotQueryRequest,
-) -> tuple[tuple[RankedSlotHit, ...], str | None]:
-    """Rank one query's candidates strictly in isolation."""
+    config: ClinicShardConfig | None = None,
+) -> tuple[tuple[RankedSlotHit, ...], str | None, str | None, bool]:
+    """Rank one query's candidates strictly in isolation.
+
+    Channel normalization uses fixed, pool-invariant reference bounds when a config
+    is supplied, so revoking an extreme or unrelated slot never rescales or reorders
+    the surviving bookable slots. Pagination is driven by an opaque continuation
+    cursor over a deterministic total order; a continuation page only returns slots
+    that were not part of any previously served page.
+
+    Returns ``(hits, empty_reason, next_cursor, has_more)``.
+    """
     if not candidates:
-        return (), "NO_MATCHING_ACTIVE_SLOTS"
+        return (), "NO_MATCHING_ACTIVE_SLOTS", None, False
 
     lex_raws = [lex for _, _, lex in candidates]
     urg_raws = [slot.urgency_score for slot, _, _ in candidates]
     load_raws = [slot.device_load_affinity for slot, _, _ in candidates]
     travel_raws = [-slot.travel_penalty_km for slot, _, _ in candidates]
 
-    lex_norms = normalize_channel_scores(lex_raws)
-    urg_norms = normalize_channel_scores(urg_raws)
-    load_norms = normalize_channel_scores(load_raws)
-    travel_norms = normalize_channel_scores(travel_raws)
+    if config is not None:
+        lex_bounds = config.channel_bound("lexical_bm25")
+        urg_bounds = config.channel_bound("urgency_score")
+        load_bounds = config.channel_bound("device_load_affinity")
+        # Travel affinity is the negated penalty, so its scale flips sign accordingly.
+        pen_bounds = config.channel_bound("travel_penalty_km")
+        travel_bounds = (-pen_bounds[1], -pen_bounds[0])
+        lex_norms = scale_channel_to_fixed_bounds(lex_raws, lex_bounds[0], lex_bounds[1])
+        urg_norms = scale_channel_to_fixed_bounds(urg_raws, urg_bounds[0], urg_bounds[1])
+        load_norms = scale_channel_to_fixed_bounds(load_raws, load_bounds[0], load_bounds[1])
+        travel_norms = scale_channel_to_fixed_bounds(
+            travel_raws, travel_bounds[0], travel_bounds[1]
+        )
+    else:
+        # Defensive fallback preserving the legacy pool-relative behavior.
+        lex_norms = normalize_channel_scores(lex_raws)
+        urg_norms = normalize_channel_scores(urg_raws)
+        load_norms = normalize_channel_scores(load_raws)
+        travel_norms = normalize_channel_scores(travel_raws)
 
     w_lex = float(weights.get("lexical", 0.42))
     w_urg = float(weights.get("urgency", 0.28))
@@ -181,13 +277,40 @@ def rank_candidates_isolated(
         )
         scored_rows.append((slot, shard_key, breakdown))
 
+    # Deterministic total order shared by every page of the same query.
     scored_rows.sort(
         key=lambda item: (-item[2].fused_score, item[0].start_min, item[0].slot_id)
     )
-    limited = scored_rows[: req.top_k]
+
+    start_offset = 0
+    if req.continuation_cursor:
+        cursor_position, cursor_slot_id = decode_continuation_cursor(req.continuation_cursor)
+        cursor_index = next(
+            (
+                idx
+                for idx, (slot, _, _) in enumerate(scored_rows)
+                if slot.slot_id == cursor_slot_id
+            ),
+            None,
+        )
+        # The cursor must point exactly one position past the last served slot in
+        # the current generation's result set; otherwise the page boundary is stale.
+        if (
+            cursor_index is None
+            or cursor_position <= 0
+            or cursor_index != cursor_position - 1
+            or cursor_position > len(scored_rows)
+        ):
+            raise ValueError(
+                "Continuation cursor does not match the current active generation result set"
+            )
+        start_offset = cursor_position
+
+    page_size = max(1, int(req.top_k))
+    page_rows = scored_rows[start_offset:start_offset + page_size]
     hits = tuple(
         RankedSlotHit(
-            rank=pos,
+            rank=start_offset + pos,
             slot_id=slot.slot_id,
             campus_id=slot.campus_id,
             device_id=slot.device_id,
@@ -200,6 +323,14 @@ def rank_candidates_isolated(
             shard_key=shard_key,
             scores=breakdown,
         )
-        for pos, (slot, shard_key, breakdown) in enumerate(limited, start=1)
+        for pos, (slot, shard_key, breakdown) in enumerate(page_rows, start=1)
     )
-    return hits, None
+
+    end_position = start_offset + len(page_rows)
+    has_more = end_position < len(scored_rows)
+    next_cursor = (
+        encode_continuation_cursor(end_position, page_rows[-1][0].slot_id)
+        if has_more and page_rows
+        else None
+    )
+    return hits, None, next_cursor, has_more

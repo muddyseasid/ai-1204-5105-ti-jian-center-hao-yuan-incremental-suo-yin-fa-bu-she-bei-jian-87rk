@@ -19,6 +19,12 @@
     "load_balance": 0.18,
     "travel_affinity": 0.12
   },
+  "channel_scale_bounds": {
+    "lexical_bm25": [0.0, 20.0],
+    "urgency_score": [0.0, 10000.0],
+    "device_load_affinity": [-5.0, 5.0],
+    "travel_penalty_km": [0.0, 50.0]
+  },
   "bm25": {
     "k1": 1.2,
     "b": 0.75

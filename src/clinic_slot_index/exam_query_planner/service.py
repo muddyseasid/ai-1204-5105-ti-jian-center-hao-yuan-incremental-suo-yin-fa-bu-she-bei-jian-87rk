@@ -91,10 +91,11 @@ class ExamQueryPlannerService:
 
         terms = self.shard_service.normalize_query_terms(req.exam_query)
         candidates, alt_count = collect_shard_candidates(snapshots, terms, req)
-        hits, empty_reason = rank_candidates_isolated(
+        hits, empty_reason, next_cursor, has_more = rank_candidates_isolated(
             candidates=candidates,
             weights=self.config.ranking_weights,
             req=req,
+            config=self.config,
         )
         return SlotQueryResponse(
             query_id=req.query_id,
@@ -105,6 +106,8 @@ class ExamQueryPlannerService:
             hits=hits,
             empty_reason=empty_reason,
             alternative_modality_count=alt_count,
+            next_continuation_cursor=next_cursor,
+            has_more=has_more,
         )
 
     def query_one(self, req: SlotQueryRequest) -> SlotQueryResponse:

@@ -218,7 +218,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_q.add_argument("--campus", default=None, help="Optional campus filter")
     p_q.add_argument("--modality", default=None, help="Optional modality filter")
     p_q.add_argument("--date", default=None, help="Optional service_date YYYY-MM-DD")
-    p_q.add_argument("--top-k", type=int, default=5, help="Maximum hits to return")
+    p_q.add_argument("--top-k", type=int, default=5, help="Maximum hits to return per page")
+    p_q.add_argument(
+        "--cursor",
+        default=None,
+        help="Opaque continuation cursor from a previous query response",
+    )
 
     p_reap = sub.add_parser("reap", help="Reap expired slots and compact tombstoned shards")
     p_reap.add_argument("--cutoff-date", required=True, help="Cutoff YYYY-MM-DD")
@@ -292,6 +297,7 @@ def dispatch_cli(argv: Sequence[str] | None = None) -> dict[str, Any]:
             modality=args.modality.upper() if args.modality else None,
             service_date=args.date,
             top_k=args.top_k,
+            continuation_cursor=args.cursor,
         )
         return rt.query_planner.query_one(req).to_dict()
 
@@ -315,7 +321,12 @@ def dispatch_cli(argv: Sequence[str] | None = None) -> dict[str, Any]:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Main CLI entrypoint writing JSON output to stdout."""
-    result = dispatch_cli(argv)
+    try:
+        result = dispatch_cli(argv)
+    except (ValueError, KeyError) as exc:
+        payload = {"error": str(exc), "error_code": "INVALID_REQUEST"}
+        sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        return 2
     sys.stdout.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
     return 0
 

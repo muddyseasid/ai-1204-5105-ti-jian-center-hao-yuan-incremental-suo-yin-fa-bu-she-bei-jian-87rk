@@ -27,9 +27,28 @@ TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9_]+")
 
 
 def compute_shard_key(slot: NormalizedSlotRecord, config: ClinicShardConfig) -> str:
-    """Assign a clinic slot to its physical modality/campus/time-band shard."""
+    """Assign a clinic slot to its physical modality/campus/time-band shard.
+
+    Uses the slot's start-minute band as its primary (home) shard key. Slots whose
+    half-open interval crosses into an adjacent band are additionally mirrored into
+    that band via :func:`compute_shard_keys`.
+    """
     band = config.resolve_time_band(slot.start_min)
     return f"{slot.campus_id}:{slot.modality}:{band}"
+
+
+def compute_shard_keys(
+    slot: NormalizedSlotRecord,
+    config: ClinicShardConfig,
+) -> tuple[str, ...]:
+    """Return every shard key that must contain this slot.
+
+    A slot crossing an adjacent time-band boundary appears in both band shards so
+    full-shard scans and band-scoped retrieval surface it at either end. The home
+    (start-minute) shard is always first, matching :func:`compute_shard_key`.
+    """
+    bands = config.resolve_time_bands_for_interval(slot.start_min, slot.end_min)
+    return tuple(f"{slot.campus_id}:{slot.modality}:{band}" for band in bands)
 
 
 def tokenize_slot_terms(slot: NormalizedSlotRecord) -> list[str]:
@@ -78,11 +97,22 @@ def build_shard_postings(
     shard_slots: Iterable[NormalizedSlotRecord],
     bm25_k1: float,
     bm25_b: float,
+    alias_slot_ids: frozenset[str] | set[str] | tuple[str, ...] = (),
 ) -> tuple[list[ShardPostingEntry], ShardSignature]:
-    """Build deterministic BM25 inverted postings and SHA-256 signature for one shard."""
+    """Build deterministic BM25 inverted postings and SHA-256 signature for one shard.
+
+    ``shard_slots`` are the slots assigned to this physical shard. A slot mirrored
+    across a time-band boundary is passed to each touched shard. Slot ids listed in
+    ``alias_slot_ids`` are cross-band mirrors whose canonical ``slot_records`` row
+    lives in another (home) shard: they participate in this shard's inverted
+    postings and read snapshot, but never count as home tombstones or get a second
+    physical ``slot_records`` insert.
+    """
+    alias_ids = frozenset(alias_slot_ids)
     all_slots = sorted(shard_slots, key=lambda s: s.slot_id)
     active_slots = [s for s in all_slots if s.status == SlotStatus.ACTIVE and s.available_quota > 0]
-    tombstone_count = sum(1 for s in all_slots if s.status != SlotStatus.ACTIVE)
+    home_slots = [s for s in all_slots if s.slot_id not in alias_ids]
+    tombstone_count = sum(1 for s in home_slots if s.status != SlotStatus.ACTIVE)
 
     doc_tokens: dict[str, list[str]] = {}
     doc_freq: collections.Counter[str] = collections.Counter()
@@ -125,6 +155,7 @@ def build_shard_postings(
     digest_payload = {
         "generation_id": generation_id,
         "shard_key": shard_key,
+        "alias_slot_ids": sorted(alias_ids),
         "slots": [
             (s.slot_id, s.event_seq, s.status.value, s.start_min, s.end_min, s.capacity, s.booked_count)
             for s in all_slots
